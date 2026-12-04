@@ -1,0 +1,80 @@
+project_name: "ngo_self_dedup"
+mode: "self_dedup"
+
+dataset1:
+  name: "ngo"
+  path: "data/dataset2.csv"
+  id_col: "id"
+  char_cols: ["ssn", "dob_year", "dob_month", "dob_year_month"]
+
+resources:
+  nicknames_path: "config/nicknames.csv"
+
+fields:
+  - name: "first_name"
+    type: "person_first_name"
+    d1_col: "first_name"
+    d2_col: "first_name"
+    weight: 0.15
+
+  - name: "last_name"
+    type: "person_last_name"
+    d1_col: "last_name"
+    d2_col: "last_name"
+    weight: 0.22
+
+  - name: "ssn"
+    type: "ssn"
+    d1_col: "ssn"
+    d2_col: "ssn"
+    weight: 0.45
+
+  - name: "dob"
+    type: "dob_composite"
+    d1_cols:
+      year: "dob_year"
+      month: "dob_month"
+      year_month: "dob_year_month"
+    d2_cols:
+      year: "dob_year"
+      month: "dob_month"
+      year_month: "dob_year_month"
+    weight: 0.18
+
+blocking:
+  max_bucket_size: 5000
+  passes:
+    - name: "ssn_prefix4"
+      keys:
+        - { field: "ssn", transform: "prefix4" }
+    - name: "ssn_last4"
+      keys:
+        - { field: "ssn", transform: "last4" }
+    - name: "dob_year_last_soundex"
+      keys:
+        - { field: "dob", transform: "dob_year" }
+        - { field: "last_name", transform: "token_soundex" }
+    - name: "dob_year_first_soundex"
+      keys:
+        - { field: "dob", transform: "dob_year" }
+        - { field: "first_name", transform: "token_soundex" }
+    - name: "dob_month_last_exact"
+      only_when_d2_missing_dob_year: true
+      keys:
+        - { field: "dob", transform: "dob_month" }
+        - { field: "last_name", transform: "token_exact" }
+
+scoring:
+  min_score_threshold: 0.50
+  top_k: 5
+  completeness_bonus: 0.20
+  suffix_conflict_penalty: 0.10
+  common_name_penalty_weight: 0.10
+  ambiguity_score_threshold: 0.75
+  ambiguity_gap_threshold: 0.10
+  require_any_comparable: ["ssn", "dob"]
+  enable_cross_boundary_name_boost: true
+
+output:
+  path: "output/ngo_self_dedup_matches.csv"
+  include_source_cols: true

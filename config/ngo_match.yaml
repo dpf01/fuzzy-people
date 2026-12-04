@@ -1,0 +1,120 @@
+project_name: "ngo_to_reference_match"
+mode: "cross_dataset"   # "cross_dataset" or "self_dedup"
+
+dataset1:
+  name: "d1"
+  path: "data/dataset1.csv"
+  id_col: "id"
+  char_cols: ["ssn", "dob", "dob_year", "dob_month", "dob_year_month"]
+
+dataset2:
+  name: "d2"
+  path: "data/dataset2.csv"
+  id_col: "id"
+  char_cols: ["ssn", "dob_year", "dob_month", "dob_year_month"]
+
+resources:
+  nicknames_path: "config/nicknames.csv"
+
+fields:
+  - name: "first_name"
+    type: "person_first_name"
+    d1_col: "first_name"
+    d2_col: "first_name"
+    weight: 0.15
+
+  - name: "last_name"
+    type: "person_last_name"
+    d1_col: "last_name"
+    d2_col: "last_name"
+    weight: 0.22
+
+  - name: "ssn"
+    type: "ssn"
+    d1_col: "ssn"
+    d2_col: "ssn"
+    weight: 0.45
+
+  - name: "dob"
+    type: "dob_composite"
+    d1_cols:
+      dob: "dob"
+      year: "dob_year"
+      month: "dob_month"
+      year_month: "dob_year_month"
+    d2_cols:
+      year: "dob_year"
+      month: "dob_month"
+      year_month: "dob_year_month"
+    weight: 0.18
+
+blocking:
+  max_bucket_size: 10000
+  passes:
+    - name: "ssn_prefix4"
+      keys:
+        - { field: "ssn", transform: "prefix4" }
+
+    - name: "ssn_last4"
+      keys:
+        - { field: "ssn", transform: "last4" }
+
+    - name: "dob_year_last_soundex"
+      keys:
+        - { field: "dob", transform: "dob_year" }
+        - { field: "last_name", transform: "token_soundex" }
+
+    - name: "dob_year_first_soundex"
+      keys:
+        - { field: "dob", transform: "dob_year" }
+        - { field: "first_name", transform: "token_soundex" }
+
+    - name: "dob_year_first_nick"
+      keys:
+        - { field: "dob", transform: "dob_year" }
+        - { field: "first_name", transform: "token_nickname_group" }
+
+    - name: "dob_ym_first_initial"
+      keys:
+        - { field: "dob", transform: "dob_year_month" }
+        - { field: "first_name", transform: "first_initial" }
+
+    - name: "dob_month_only_last_soundex"
+      only_when_d2_missing_dob_year: true
+      keys:
+        - { field: "dob", transform: "dob_month" }
+        - { field: "last_name", transform: "token_soundex" }
+
+    - name: "dob_month_only_first_token"
+      only_when_d2_missing_dob_year: true
+      keys:
+        - { field: "dob", transform: "dob_month" }
+        - { field: "first_name", transform: "token_exact" }
+
+    - name: "dob_month_only_first_nick"
+      only_when_d2_missing_dob_year: true
+      keys:
+        - { field: "dob", transform: "dob_month" }
+        - { field: "first_name", transform: "token_nickname_group" }
+
+    - name: "dob_year_pm1_last_soundex_fi"
+      keys:
+        - { field: "dob", transform: "dob_year_pm1" }
+        - { field: "last_name", transform: "token_soundex" }
+        - { field: "first_name", transform: "first_initial" }
+
+scoring:
+  min_score_threshold: 0.30
+  top_k: 5
+  completeness_bonus: 0.20
+  suffix_conflict_penalty: 0.10
+  common_name_penalty_weight: 0.10
+  ambiguity_score_threshold: 0.75
+  ambiguity_gap_threshold: 0.10
+  require_any_comparable: ["ssn", "dob"]
+  enable_cross_boundary_name_boost: true
+
+output:
+  path: "output/ngo_matches.csv"
+  ambiguous_path: "output/ngo_ambiguous_matches.csv"
+  include_source_cols: true
