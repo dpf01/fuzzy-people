@@ -50,7 +50,7 @@ fields:
 
 blocking:
   max_bucket_size: 25000
-  batch_size: 5000
+  batch_size: 1000
   passes:
     - name: "ssn_prefix4"
       keys:
@@ -105,12 +105,12 @@ blocking:
         - { field: "first_name", transform: "first_initial" }
 
 scoring:
-  min_score_threshold: 0.70
+  method: "bayesian"
+  bayesian_temperature: 3.0
+  min_score_threshold: 0.35
   top_k: 5
-  completeness_bonus: 0.20
-  suffix_conflict_penalty: 0.10
-  common_name_penalty_weight: 0.10
-  ambiguity_score_threshold: 0.75
+  suffix_conflict_llr: 2.0
+  ambiguity_score_threshold: 0.45
   ambiguity_gap_threshold: 0.10
   require_any_comparable: ["ssn", "dob"]
   enable_cross_boundary_name_boost: true

@@ -344,3 +344,78 @@ test_that("Batched execution produces identical results to unbatched execution",
 
   expect_equal(res_batched, res_unbatched)
 })
+
+test_that("Bayesian scoring separates SSN matches, rare names, common names, and suffix conflicts", {
+  # Build 600 rows so pooled empirical token rarity / u_freq activates (>= min_rows_for_rarity)
+  n_fill <- 595L
+  d1 <- data.table(
+    id = as.character(seq_len(n_fill + 4L)),
+    first_name = c(rep("Michael", n_fill), "Zebulon", "Michael", "Robert", "Thomas"),
+    last_name = c(rep("Smith", n_fill), "Quixote", "Smith", "Vance", "Miller"),
+    ssn = c(sprintf("900%06d", seq_len(n_fill)), "111223333", "222334444", "333445555", "444556666"),
+    dob = rep("1980-05-14", n_fill + 4L),
+    dob_year = rep("1980", n_fill + 4L),
+    dob_month = rep("05", n_fill + 4L),
+    dob_year_month = rep("1980-05", n_fill + 4L)
+  )
+  # Query records:
+  # 1) Full SSN + name + DOB match -> near 100%
+  # 2) Missing SSN + rare name + year_month DOB -> much higher than common name
+  # 3) Missing SSN + ultra-common name ("Michael Smith") + year_month DOB -> penalized via high u_freq
+  # 4) Missing SSN + suffix conflict ("Jr" vs none/Sr) -> reduced by suffix_conflict_llr
+  d1[n_fill + 3L, last_name := "Vance Sr"]
+  d2 <- data.table(
+    id = c("full_ssn", "rare_no_ssn", "common_no_ssn", "suffix_conflict"),
+    first_name = c("Thomas", "Zebulon", "Michael", "Robert"),
+    last_name = c("Miller", "Quixote", "Smith", "Vance Jr"),
+    ssn = c("444556666", "", "", ""),
+    dob_year = c("", "", "", ""),
+    dob_month = c("", "", "", ""),
+    dob_year_month = c("1980-05", "1980-05", "1980-05", "1980-05")
+  )
+
+  cfg <- list(
+    mode = "cross_dataset",
+    dataset1 = list(name = "d1", path = write_temp_csv(d1), id_col = "id",
+                    char_cols = c("ssn", "dob", "dob_year", "dob_month", "dob_year_month")),
+    dataset2 = list(name = "d2", path = write_temp_csv(d2), id_col = "id",
+                    char_cols = c("ssn", "dob_year", "dob_month", "dob_year_month")),
+    resources = list(nicknames_path = cfg_path("config/nicknames.csv")),
+    fields = list(
+      list(name = "first_name", type = "person_first_name", d1_col = "first_name", d2_col = "first_name", weight = 0.15),
+      list(name = "last_name",  type = "person_last_name",  d1_col = "last_name",  d2_col = "last_name",  weight = 0.22),
+      list(name = "ssn",        type = "ssn",               d1_col = "ssn",        d2_col = "ssn",        weight = 0.45),
+      list(name = "dob",        type = "dob_composite",
+           d1_cols = list(dob = "dob", year = "dob_year", month = "dob_month", year_month = "dob_year_month"),
+           d2_cols = list(year = "dob_year", month = "dob_month", year_month = "dob_year_month"),
+           weight = 0.18)
+    ),
+    blocking = list(
+      max_bucket_size = 5000L,
+      passes = list(
+        list(name = "ssn_prefix4", keys = list(list(field = "ssn", transform = "prefix4"))),
+        list(name = "dob_ym_fi", keys = list(
+          list(field = "dob", transform = "dob_year_month"),
+          list(field = "first_name", transform = "first_initial")
+        ))
+      )
+    ),
+    scoring = list(
+      method = "bayesian",
+      bayesian_temperature = 3.0,
+      min_score_threshold = 0.05,
+      top_k = 1L,
+      suffix_conflict_llr = 2.0,
+      require_any_comparable = list("ssn", "dob")
+    ),
+    output = list(include_source_cols = FALSE)
+  )
+
+  res <- run_fuzzy_match(cfg, verbose = FALSE, nthread = 1L)
+  sc <- setNames(res$weighted_score, res$d2_id)
+
+  expect_gt(sc[["full_ssn"]], 95.0)
+  expect_gt(sc[["full_ssn"]], sc[["rare_no_ssn"]])
+  expect_gt(sc[["rare_no_ssn"]], sc[["common_no_ssn"]])
+  expect_gt(sc[["rare_no_ssn"]], sc[["suffix_conflict"]])
+})

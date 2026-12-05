@@ -48,7 +48,7 @@ A general-purpose, configuration-driven fuzzy-matching pipeline in R for linking
 # 1/10th scale (~11s)
 Rscript scripts/fuzzy_match.R --config config/ngo_match.yaml
 
-# Full scale 1.5M x 100k (~8.6 min in 5,000-row batches, <3 GB RAM)
+# Full scale 1.5M x 100k (~8.4 min in 1,000-row batches, ~2.8 GB RSS)
 Rscript scripts/fuzzy_match.R --config config/ngo_match_full.yaml
 
 # Suppress progress & summary output (prints no record data in either mode)
@@ -62,13 +62,16 @@ This produces:
 ### 3. Evaluate on synthetic data (optional)
 
 ```bash
-.venv/bin/python scripts/evaluate_matches.py --matches output/ngo_matches.csv --ground-truth data/ground_truth.csv
+python3 scripts/evaluate_matches.py --matches output/ngo_matches.csv --ground-truth data/ground_truth.csv
 ```
+
+Reports precision, recall (excluding unmatchable name-only pairs that lack both comparable SSN and comparable DOB unless `--include-name-only` is passed), `F0.5`, `Eff-N` ($\text{Precision}^2 \times \text{Matched}$), marginal `dFP/dTP`, and emits the top 15 false positives and top 15 false negatives for error analysis.
 
 ### 4. Run unit tests
 
 ```bash
 Rscript -e 'testthat::test_file("tests/test_matching.R")'
+python3 -m unittest discover -s tests
 ```
 
 ---
@@ -200,18 +203,26 @@ Supported `transform` values:
 
 #### 5. `scoring`
 
+Two scoring methods are supported via `scoring.method`:
+* `"weighted"` *(default when `method` is omitted)*: Normalized weighted average across comparable fields with `completeness_bonus` and `common_name_penalty_weight`.
+* `"bayesian"` *(used in `config/ngo_match.yaml` and `config/ngo_match_full.yaml`)*: Empirical **Fellegi–Sunter** log-likelihood ratio scoring. Prior odds scale with `expected_match_count / max(nrow(dataset1), 10000)` (accounting for reference-set collision rate), name fields use pooled empirical token frequencies (`u_freq`, including Soundex-group smoothing and single-char initial priors), SSN matches use pooled duplicate-adjusted ID frequency, and missing fields contribute `0` log-odds instead of renormalizing remaining weights upward.
+
 | Key | Default | Description |
 |---|---|---|
+| `method` | `"weighted"` | `"weighted"` (legacy weighted average) or `"bayesian"` (empirical Fellegi–Sunter log-odds mapped via sigmoid). |
+| `bayesian_temperature` | `3.0` | *(Bayesian)* Logistic temperature scaling `plogis(log_odds / T)` to spread posterior scores cleanly across `0`–`100%` for ranking and review cutoffs. |
+| `expected_match_count` | `0.5` | *(Bayesian)* Expected matches per query row in `dataset1`, setting prior probability `expected_match_count / max(N1, 10000)`. |
+| `suffix_conflict_llr` | `2.0` | *(Bayesian)* Log-odds penalty subtracted when generational suffixes conflict (`Jr.` vs `Sr.`). |
 | `min_score_threshold` | `0.30` | Minimum `weighted_score` (`0.0`–`1.0`) required to include a pair in output. |
 | `top_k` | `5` | Maximum candidate matches retained per `dataset2` record. |
-| `completeness_bonus` | `0.20` | Scales score by `(1 - c) + c * (available_weight / total_weight)` so full-evidence matches (e.g., SSN + DOB + Name) rank above missing-SSN or missing-DOB matches, while missing fields still beat explicit mismatches. |
-| `suffix_conflict_penalty` | `0.10` | Subtracted from `weighted_score` when both records have generational suffixes that disagree (e.g., `Jr.` vs `Sr.`). |
-| `common_name_penalty_weight` | `0.10` | Penalizes matches on very common names (computed symmetrically from pooled token frequencies across both datasets) when non-name corroborating fields are missing or low-specificity (e.g., missing phone/SSN with only ZIP or birth-year matching). Automatically adapts to any schema via noisy-OR combination of non-name field `identifying_strength`; strongly corroborated matches and rare names receive near-zero penalty. |
-| `min_rows_for_rarity` | `500` | Minimum total pooled non-empty name tokens before empirical name-rarity scoring activates (prevents distortion on tiny test datasets). |
+| `completeness_bonus` | `0.20` | *(Weighted)* Scales score by `(1 - c) + c * (available_weight / total_weight)` so full-evidence matches rank above partial-evidence matches. |
+| `suffix_conflict_penalty` | `0.10` | *(Weighted)* Subtracted from `weighted_score` when generational suffixes disagree (`Jr.` vs `Sr.`). |
+| `common_name_penalty_weight` | `0.10` | *(Weighted)* Penalizes matches on very common names when non-name corroborating fields are missing or low-specificity. |
+| `min_rows_for_rarity` | `500` | Minimum total pooled non-empty name tokens before empirical name-rarity / `u_freq` scoring activates (prevents distortion on tiny test datasets). |
 | `ambiguity_score_threshold` | `0.75` | Threshold (`0.0`–`1.0`) used for `has_d1_conflict` and `has_competing_candidate`. |
 | `ambiguity_gap_threshold` | `0.10` | Score gap (`0.0`–`1.0`) below which rank 1 vs rank 2 is flagged as competing (`has_competing_candidate`). |
 | `require_any_comparable` | `[]` | List of logical field names (e.g., `["ssn", "dob"]`). Drops any candidate pair where **all** listed fields are non-comparable (prevents matching on name alone). |
-| `enable_cross_boundary_name_boost` | `false` | If `true`, checks concatenated `first_name + last_name` similarity when tokens shift across the first/last boundary. |
+| `enable_cross_boundary_name_boost` | `false` | If `true`, checks concatenated `first_name + last_name` similarity when token counts shift across the first/last boundary and a cross-boundary token matches (`>= 0.85`). |
 
 #### 6. `output`
 
@@ -229,31 +240,40 @@ Supported `transform` values:
   * `candidate_rank`: `1..K` for this `dataset2` record.
   * `d2_candidate_count`: Total qualifying matches ≥ `min_score_threshold` for this `dataset2` record.
   * `score_gap_to_second`: Points separating rank 1 and rank 2 for this `dataset2` record.
-  * `has_competing_candidate`: `TRUE` when rank 2 is ≥ `88%` or within `ambiguity_gap_threshold` (`10` pts) of rank 1 (for rank 1 ≥ `65%`).
+  * `has_competing_candidate`: `TRUE` when rank 2 is ≥ `88%` or within `ambiguity_gap_threshold` (`10` pts) of rank 1 (for rank 1 ≥ `min(65%, ambiguity_score_threshold)`).
   * `d1_strong_match_count` / `has_d1_conflict`: Counts how many `dataset2` records scored ≥ `ambiguity_score_threshold` against the same `dataset1` record.
   * `has_other_candidates`: `TRUE` if `d2_candidate_count > 1` or `d1_candidate_count > 1`.
 
-### Benchmarks & Recommended Cutoffs
+### Benchmarks & Recommended Cutoffs (Bayesian Mode)
+
+Recall below is measured against the **matchable** ground-truth subset (pairs with at least one comparable SSN or DOB component: `5,699 / 6,000` at 1/10th scale, `56,978 / 60,000` at full scale).
 
 #### 1.5M × 100k Full-Scale Synthetic Benchmark (`config/ngo_match_full.yaml`)
-* **Runtime:** **515.1s (~8.6 min)** scoring **104.3M candidate pairs** in 20 batches (`batch_size=5000`) within < 3 GB RAM (on a 6.3 GB RAM / 0 swap machine).
-* **Top-5 candidate recall:** **54,752 / 60,000 (91.3%)**; **≥ 90%** achieves **100.0% precision** (37,881 TP, 0 FP); **≥ 88%** achieves **99.3% precision** (41,871 TP, 294 FP, 69.8% recall); **≥ 85%** achieves **95.3% precision** (46,812 TP, 2,288 FP, 78.0% recall).
+* **Runtime & Memory:** **503.7s (~8.4 min)** scoring **104.3M candidate pairs** in 100 batches (`batch_size=1000`) at **2.7–2.8 GB RSS** (on a 6.3 GB RAM / 0 swap machine).
+* **Top-5 candidate recall:** **52,642 / 56,978 (92.4%)**.
+* **Key cutoffs:**
+  * **≥ 85%:** **100.0% precision** (`38,577` TP, `0` FP, `67.7%` recall).
+  * **≥ 65%:** **99.4% precision** (`43,358` TP, `275` FP, `76.1%` recall).
+  * **≥ 60% (Peak `F0.5 = 93.9%`):** **98.5% precision** (`44,951` TP, `664` FP, `78.9%` recall, marginal `dFP/dTP = 0.24`).
+  * **≥ 50% (Peak `Eff-N = 45,552`):** **95.4% precision** (`47,764` TP, `2,319` FP, `83.8%` recall, marginal `dFP/dTP = 0.75`).
 
 #### 150k × 10k Sample Benchmark (`config/ngo_match.yaml`)
-* **Runtime:** **10.7s** scoring **1.02M candidate pairs**; **Top-5 recall:** **5,654 / 6,000 (94.2%)**.
-* **≥ 88%:** **100.0% precision** (4,184 TP, 1 FP, 69.7% recall); **≥ 85%:** **99.5% precision** (4,751 TP, 22 FP, 79.2% recall).
+* **Runtime:** **11.4s** scoring **1.06M candidate pairs**; **Top-5 recall:** **5,648 / 5,699 (99.1%)**.
+* **≥ 82%:** **100.0% precision** (`4,158` TP, `0` FP, `73.0%` recall).
+* **≥ 60% (Peak `F0.5 = 96.4%`):** **98.5% precision** (`5,082` TP, `80` FP, `89.2%` recall).
+* **≥ 50% (Peak `Eff-N = 5,094`):** **96.3% precision** (`5,291` TP, `205` FP, `92.8%` recall, `dFP/dTP = 0.79`).
 
-#### Practical Cutoffs
-* **≥ 90% (High-confidence / auto-accept zone):** 100.0% precision at both 150k and 1.5M scale.
-* **85% – 90% (Visual inspection / review zone):** 95.3%–99.3% precision at 1.5M scale; inspect competing cases via `output/ngo_ambiguous_matches.csv` and exclude unresolved ties.
-* **< 82–85% (Low-confidence / floor zone):** Rapidly increasing false positives from common-name collisions unless an SSN/ID match is paired with a completely different first name. Setting `min_score_threshold: 0.70` is a practical floor for production review.
+#### Practical Cutoffs (`method: "bayesian"`, `bayesian_temperature: 3.0`)
+* **≥ 60% – 65% (High-confidence / auto-accept zone):** 98.5%–99.4% precision even at 1.5M scale (`0` FPs at `>= 85%`).
+* **50% – 60% (Visual inspection / power-maximizing zone):** `Eff-N` peaks around `50%` (`95.4%` precision at 1.5M scale); inspect competing cases via `output/ngo_ambiguous_matches.csv` (`ambiguity_score_threshold: 0.45`).
+* **< 45% – 50% (Diminishing-returns zone):** Marginal `dFP/dTP` exceeds `1.0` (`1.27` at `>= 45%`, `2.21` at `>= 40%` on 1.5M scale).
 
 ---
 
 ## Performance & Scaling to Very Large Datasets (e.g., 50M Rows)
 
 * **150k × 10k:** Runs in **~11 seconds** in memory.
-* **1.5M × 100k:** Runs in **~8.6 minutes** using `batch_size: 5000` within ~3 GB RAM.
+* **1.5M × 100k:** Runs in **~8.4 minutes** using `batch_size: 1000` within **~2.8 GB RSS**.
 * **50M rows (~6M unique people with heavy duplication):** Loading 50M rows + normalized token tables + all-pass candidate joins into R memory at once will exceed typical workstation RAM (32–64 GB), and uncollapsed duplicates amplify bucket sizes quadratically ($8.3^2 \approx 69\times$ more pairs in self-dedup). To scale this architecture to 50M rows offline:
   1. **Pre-collapse exact duplicates out-of-core** using `duckdb` (already installed in R) on normalized `(first_name, last_name, ssn, dob)` before fuzzy matching—shrinking 50M rows closer to the ~6M unique people, then re-expanding cluster IDs afterward.
   2. **Batch / partition execution:** Process `dataset2` (or `self_dedup` partitions) in chunks (e.g., 50k–100k query rows per batch, or partitioned by blocking prefix) and stream results directly to CSV/Parquet via `duckdb` or `nanoparquet`.

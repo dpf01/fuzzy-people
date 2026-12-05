@@ -119,7 +119,7 @@ score_candidate_batch <- function(
   if (isTRUE(scoring_cfg$enable_cross_boundary_name_boost) && !is.null(fn_field) && !is.null(ln_field)) {
     fn_sc <- field_scores[[fn_field]]
     ln_sc <- field_scores[[ln_field]]
-    check_idx <- which(!is.na(fn_sc) & !is.na(ln_sc) & (fn_sc < 0.90 | ln_sc < 0.90))
+    check_idx <- which(!is.na(fn_sc) & !is.na(ln_sc) & (fn_sc < 0.96 | ln_sc < 0.96))
     if (length(check_idx) > 0L) {
       full1 <- paste(prep1[[fn_field]]$clean[idx1[check_idx]], prep1[[ln_field]]$clean[idx1[check_idx]])
       full2 <- paste(prep2[[fn_field]]$clean[idx2[check_idx]], prep2[[ln_field]]$clean[idx2[check_idx]])
@@ -131,13 +131,39 @@ score_candidate_batch <- function(
       }
       rem_cb <- which(!exact_full)
       if (length(rem_cb) > 0L) {
-        jw_full <- stringsim(full1[rem_cb], full2[rem_cb], method = "jw", p = 0.1, nthread = nthread)
-        high <- which(jw_full >= 0.90)
-        if (length(high) > 0L) {
-          hi <- check_idx[rem_cb[high]]
-          boost_val <- pmin(0.92, jw_full[high] * 0.95)
-          field_scores[[fn_field]][hi] <- pmax(field_scores[[fn_field]][hi], boost_val)
-          field_scores[[ln_field]][hi] <- pmax(field_scores[[ln_field]][hi], boost_val)
+        ri <- check_idx[rem_cb]
+        # Require an actual cross-boundary token match (e.g., middle/second first-name token
+        # matching first token of last_name, or vice versa) so normal first-name matches with
+        # completely unrelated last names are never boosted by prefix Jaro-Winkler.
+        has_shift <- (prep1[[fn_field]]$n_tok[idx1[ri]] != prep2[[fn_field]]$n_tok[idx2[ri]]) |
+          (prep1[[ln_field]]$n_tok[idx1[ri]] != prep2[[ln_field]]$n_tok[idx2[ri]])
+        if (any(has_shift)) {
+          si <- which(has_shift)
+          r_si <- ri[si]
+          c1_a <- prep1[[fn_field]]$tok_last[idx1[r_si]]; c1_b <- prep2[[ln_field]]$tok1[idx2[r_si]]
+          c2_a <- prep2[[fn_field]]$tok_last[idx2[r_si]]; c2_b <- prep1[[ln_field]]$tok1[idx1[r_si]]
+          cross_sim1 <- ifelse(
+            prep1[[fn_field]]$n_tok[idx1[r_si]] > 1L & nchar(c1_a) >= 2L & nchar(c1_b) >= 2L,
+            stringsim(c1_a, c1_b, method = "jw", p = 0.1, nthread = nthread),
+            0.0
+          )
+          cross_sim2 <- ifelse(
+            prep2[[fn_field]]$n_tok[idx2[r_si]] > 1L & nchar(c2_a) >= 2L & nchar(c2_b) >= 2L,
+            stringsim(c2_a, c2_b, method = "jw", p = 0.1, nthread = nthread),
+            0.0
+          )
+          shifted <- which(pmax(cross_sim1, cross_sim2) >= 0.85)
+          if (length(shifted) > 0L) {
+            sh_pos <- rem_cb[si[shifted]]
+            jw_full <- stringsim(full1[sh_pos], full2[sh_pos], method = "jw", p = 0.1, nthread = nthread)
+            high <- which(jw_full >= 0.90)
+            if (length(high) > 0L) {
+              hi <- check_idx[sh_pos[high]]
+              boost_val <- pmin(0.92, jw_full[high] * 0.95)
+              field_scores[[fn_field]][hi] <- pmax(field_scores[[fn_field]][hi], boost_val)
+              field_scores[[ln_field]][hi] <- pmax(field_scores[[ln_field]][hi], boost_val)
+            }
+          }
         }
       }
     }
@@ -181,28 +207,6 @@ score_candidate_batch <- function(
     suffix_conflict <- nzchar(suf1) & nzchar(suf2) & (suf1 != suf2)
   }
 
-  # Compute weighted score with renormalization + completeness bonus
-  num <- rep(0.0, length(idx1))
-  den <- rep(0.0, length(idx1))
-  total_weight <- sum(field_weights)
-
-  for (fname in names(field_scores)) {
-    w <- field_weights[fname]
-    sc <- field_scores[[fname]]
-    eff <- field_eff[[fname]]
-    valid <- !is.na(sc) & eff > 0.0
-    if (any(valid)) {
-      num[valid] <- num[valid] + w * eff[valid] * sc[valid]
-      den[valid] <- den[valid] + w * eff[valid]
-    }
-  }
-
-  raw_weighted <- ifelse(den > 0.0, num / den, 0.0)
-  completeness <- if (total_weight > 0.0) pmin(1.0, den / total_weight) else 1.0
-  c_bonus <- if (!is.null(scoring_cfg$completeness_bonus)) as.numeric(scoring_cfg$completeness_bonus) else 0.20
-  suf_pen <- if (!is.null(scoring_cfg$suffix_conflict_penalty)) as.numeric(scoring_cfg$suffix_conflict_penalty) else 0.10
-  common_pen_w <- if (!is.null(scoring_cfg$common_name_penalty_weight)) as.numeric(scoring_cfg$common_name_penalty_weight) else 0.10
-
   # Symmetric pooled name rarity (0 = ultra-common, 1 = rare)
   name_rarity <- rep(NA_real_, length(idx1))
   if (!is.null(fn_field) && !is.null(ln_field)) {
@@ -213,12 +217,55 @@ score_candidate_batch <- function(
     name_rarity <- pmin(prep1[[full_name_field]]$rarity[idx1], prep2[[full_name_field]]$rarity[idx2])
   }
 
-  # Schema-agnostic non-name corroboration strength (noisy-OR across all non-name fields)
-  non_name_strength <- compute_non_name_corroboration(cfg$fields, field_scores, field_eff, length(idx1))
-  common_pen <- ifelse(!is.na(name_rarity), common_pen_w * (1.0 - name_rarity) * (1.0 - non_name_strength), 0.0)
+  scoring_method <- if (!is.null(scoring_cfg$method)) {
+    tolower(as.character(scoring_cfg$method))
+  } else {
+    "weighted"
+  }
+  if (scoring_method == "bayesian") {
+    weighted_score <- compute_bayesian_weighted_scores(
+      fields_cfg = cfg$fields,
+      field_scores = field_scores,
+      field_eff = field_eff,
+      prep1 = prep1,
+      prep2 = prep2,
+      idx1 = idx1,
+      idx2 = idx2,
+      dob_detail = dob_detail,
+      suffix_conflict = suffix_conflict,
+      n1_total = nrow(dt1),
+      scoring_cfg = scoring_cfg
+    )
+  } else {
+    # Legacy heuristic weighted score with renormalization + completeness bonus
+    num <- rep(0.0, length(idx1))
+    den <- rep(0.0, length(idx1))
+    total_weight <- sum(field_weights)
 
-  weighted_score <- raw_weighted * ((1.0 - c_bonus) + c_bonus * completeness)
-  weighted_score <- pmax(0.0, weighted_score - ifelse(suffix_conflict, suf_pen, 0.0) - common_pen)
+    for (fname in names(field_scores)) {
+      w <- field_weights[fname]
+      sc <- field_scores[[fname]]
+      eff <- field_eff[[fname]]
+      valid <- !is.na(sc) & eff > 0.0
+      if (any(valid)) {
+        num[valid] <- num[valid] + w * eff[valid] * sc[valid]
+        den[valid] <- den[valid] + w * eff[valid]
+      }
+    }
+
+    raw_weighted <- ifelse(den > 0.0, num / den, 0.0)
+    completeness <- if (total_weight > 0.0) pmin(1.0, den / total_weight) else 1.0
+    c_bonus <- if (!is.null(scoring_cfg$completeness_bonus)) as.numeric(scoring_cfg$completeness_bonus) else 0.20
+    suf_pen <- if (!is.null(scoring_cfg$suffix_conflict_penalty)) as.numeric(scoring_cfg$suffix_conflict_penalty) else 0.10
+    common_pen_w <- if (!is.null(scoring_cfg$common_name_penalty_weight)) as.numeric(scoring_cfg$common_name_penalty_weight) else 0.10
+
+    # Schema-agnostic non-name corroboration strength (noisy-OR across all non-name fields)
+    non_name_strength <- compute_non_name_corroboration(cfg$fields, field_scores, field_eff, length(idx1))
+    common_pen <- ifelse(!is.na(name_rarity), common_pen_w * (1.0 - name_rarity) * (1.0 - non_name_strength), 0.0)
+
+    weighted_score <- raw_weighted * ((1.0 - c_bonus) + c_bonus * completeness)
+    weighted_score <- pmax(0.0, weighted_score - ifelse(suffix_conflict, suf_pen, 0.0) - common_pen)
+  }
 
   # Filter by threshold
   min_thresh <- if (!is.null(scoring_cfg$min_score_threshold)) as.numeric(scoring_cfg$min_score_threshold) else 0.30
@@ -263,7 +310,7 @@ score_candidate_batch <- function(
   res[, has_competing_candidate := if (.N >= 2L) {
     (weighted_score[2L] >= amb_thresh & (weighted_score[1L] - weighted_score[2L]) <= amb_gap) |
       weighted_score[2L] >= 88.0 |
-      (weighted_score[1L] >= 65.0 & (weighted_score[1L] - weighted_score[2L]) <= amb_gap)
+      (weighted_score[1L] >= min(65.0, amb_thresh) & (weighted_score[1L] - weighted_score[2L]) <= amb_gap)
   } else FALSE, by = d2_idx]
 
   res <- res[candidate_rank <= top_k]
@@ -271,8 +318,11 @@ score_candidate_batch <- function(
   res
 }
 
-run_fuzzy_match <- function(cfg, verbose = TRUE, nthread = parallel::detectCores(logical = TRUE)) {
+run_fuzzy_match <- function(cfg, verbose = TRUE, nthread = min(4L, parallel::detectCores(logical = TRUE))) {
   if (is.na(nthread) || nthread < 1L) nthread <- 1L
+  old_dt_threads <- data.table::getDTthreads()
+  data.table::setDTthreads(nthread)
+  on.exit(data.table::setDTthreads(old_dt_threads), add = TRUE)
   t0 <- proc.time()[["elapsed"]]
 
   mode <- if (!is.null(cfg$mode)) cfg$mode else "cross_dataset"
@@ -318,6 +368,8 @@ run_fuzzy_match <- function(cfg, verbose = TRUE, nthread = parallel::detectCores
   rarity_res <- attach_pooled_rarity(prep1, prep2, cfg$fields, mode = mode, min_rows = min_rows_rarity)
   prep1 <- rarity_res$prep1
   prep2 <- rarity_res$prep2
+  rm(rarity_res)
+  gc(FALSE)
 
   # Build Dataset 1 blocking index once
   if (verbose) { cat("Building blocking index...\n"); flush.console() }

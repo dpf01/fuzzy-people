@@ -242,7 +242,7 @@ parse_dob_composite <- function(dt, cols_map) {
 # Precompute Normalized Dataset Representation
 # ---------------------------------------------------------------------------
 
-compute_pooled_token_rarity <- function(tok1_vec, tok2_vec = NULL, min_rows = 500L) {
+compute_pooled_token_rarity <- function(tok1_vec, tok2_vec = NULL, sx1_vec = NULL, sx2_vec = NULL, min_rows = 500L) {
   n1 <- length(tok1_vec)
   n2 <- if (is.null(tok2_vec)) 0L else length(tok2_vec)
 
@@ -253,17 +253,36 @@ compute_pooled_token_rarity <- function(tok1_vec, tok2_vec = NULL, min_rows = 50
   if (n_pop < min_rows) {
     return(list(
       r1 = rep(1.0, n1),
-      r2 = if (is.null(tok2_vec)) NULL else rep(1.0, n2)
+      r2 = if (is.null(tok2_vec)) NULL else rep(1.0, n2),
+      u1 = rep(NA_real_, n1),
+      u2 = if (is.null(tok2_vec)) NULL else rep(NA_real_, n2)
     ))
   }
 
-  dt_cnt <- data.table(tok = pooled[nz])[, .N, by = tok]
-  dt_cnt[, freq := N / n_pop]
+  pooled_nz <- pooled[nz]
+  if (!is.null(sx1_vec)) {
+    pooled_sx <- if (is.null(tok2_vec)) sx1_vec else c(sx1_vec, sx2_vec)
+    sx_nz <- pooled_sx[nz]
+    dt_sx <- data.table(sx = sx_nz[nzchar(sx_nz)])[, .(N_sx = .N), by = sx]
+    dt_sx[, freq_sx := N_sx / n_pop]
+    dt_cnt <- data.table(tok = pooled_nz, sx = sx_nz)[, .(N = .N, sx = sx[1L]), by = tok]
+    dt_cnt[dt_sx, on = "sx", freq_sx := i.freq_sx]
+    dt_cnt[is.na(freq_sx), freq_sx := 0.0]
+    dt_cnt[, freq := pmax(N / n_pop, 0.25 * freq_sx)]
+  } else {
+    dt_cnt <- data.table(tok = pooled_nz)[, .(N = .N), by = tok]
+    dt_cnt[, freq := N / n_pop]
+  }
+
+  dt_cnt[, u_freq := pmin(0.15, pmax(1e-5, freq))]
+  dt_cnt[nchar(tok) <= 1L, u_freq := pmax(u_freq, 0.08)]
   dt_cnt[, rarity := pmin(1.0, pmax(0.0, (-log10(freq) - 1.6) / 2.0))]
   dt_cnt[nchar(tok) <= 1L, rarity := 0.0]
 
   rmap <- dt_cnt$rarity
   names(rmap) <- dt_cnt$tok
+  umap <- dt_cnt$u_freq
+  names(umap) <- dt_cnt$tok
 
   lookup_r <- function(v) {
     out <- rep(0.5, length(v))
@@ -276,9 +295,64 @@ compute_pooled_token_rarity <- function(tok1_vec, tok2_vec = NULL, min_rows = 50
     out
   }
 
+  lookup_u <- function(v) {
+    out <- rep(0.01, length(v))
+    v_nz <- nzchar(v)
+    if (any(v_nz)) {
+      out[v_nz] <- unname(umap[v[v_nz]])
+      out[is.na(out)] <- 0.01
+    }
+    out[nchar(v) <= 1L] <- pmax(out[nchar(v) <= 1L], 0.08)
+    out
+  }
+
   list(
     r1 = lookup_r(tok1_vec),
-    r2 = if (is.null(tok2_vec)) NULL else lookup_r(tok2_vec)
+    r2 = if (is.null(tok2_vec)) NULL else lookup_r(tok2_vec),
+    u1 = lookup_u(tok1_vec),
+    u2 = if (is.null(tok2_vec)) NULL else lookup_u(tok2_vec)
+  )
+}
+
+compute_pooled_id_freq <- function(v1, v2 = NULL, min_rows = 500L, min_u = 1e-7) {
+  n1 <- length(v1)
+  n2 <- if (is.null(v2)) 0L else length(v2)
+  pooled <- if (is.null(v2)) v1 else c(v1, v2)
+  nz <- nzchar(pooled)
+  n_pop <- sum(nz)
+  if (n_pop < min_rows) {
+    return(list(
+      u1 = rep(min_u, n1),
+      u2 = if (is.null(v2)) NULL else rep(min_u, n2)
+    ))
+  }
+  dt_cnt <- data.table(val = pooled[nz])[, .N, by = val][N > 1L]
+  rm(pooled, nz)
+  if (nrow(dt_cnt) == 0L) {
+    return(list(
+      u1 = rep(min_u, n1),
+      u2 = if (is.null(v2)) NULL else rep(min_u, n2)
+    ))
+  }
+  # Subtract 1 for self-occurrence when computing non-match background rate;
+  # unique values (N == 1) have rate 0 and clamp to min_u.
+  dt_cnt[, u_freq := pmin(0.10, pmax(min_u, (N - 1.0) / n_pop))]
+  umap <- dt_cnt$u_freq
+  names(umap) <- dt_cnt$val
+  rm(dt_cnt)
+  lookup_id_u <- function(v) {
+    out <- rep(min_u, length(v))
+    v_nz <- nzchar(v)
+    if (any(v_nz)) {
+      hit <- unname(umap[v[v_nz]])
+      hit[is.na(hit)] <- min_u
+      out[v_nz] <- hit
+    }
+    out
+  }
+  list(
+    u1 = lookup_id_u(v1),
+    u2 = if (is.null(v2)) NULL else lookup_id_u(v2)
   )
 }
 
@@ -287,13 +361,53 @@ attach_pooled_rarity <- function(prep1, prep2, fields_cfg, mode = "cross_dataset
     fname <- f$name
     if (f$type %chin% c("person_first_name", "person_last_name", "person_full_name")) {
       if (mode == "self_dedup") {
-        rr <- compute_pooled_token_rarity(prep1[[fname]]$tok1, NULL, min_rows = min_rows)
+        rr <- compute_pooled_token_rarity(
+          prep1[[fname]]$tok1, NULL,
+          prep1[[fname]]$sx1, NULL,
+          min_rows = min_rows
+        )
         prep1[[fname]]$rarity <- rr$r1
         prep2[[fname]]$rarity <- rr$r1
+        prep1[[fname]]$u_freq <- rr$u1
+        prep2[[fname]]$u_freq <- rr$u1
+        if (f$type == "person_full_name") {
+          rr_l <- compute_pooled_token_rarity(
+            prep1[[fname]]$tok_last, NULL,
+            prep1[[fname]]$sx_last, NULL,
+            min_rows = min_rows
+          )
+          prep1[[fname]]$u_last <- rr_l$u1
+          prep2[[fname]]$u_last <- rr_l$u1
+        }
       } else {
-        rr <- compute_pooled_token_rarity(prep1[[fname]]$tok1, prep2[[fname]]$tok1, min_rows = min_rows)
+        rr <- compute_pooled_token_rarity(
+          prep1[[fname]]$tok1, prep2[[fname]]$tok1,
+          prep1[[fname]]$sx1, prep2[[fname]]$sx1,
+          min_rows = min_rows
+        )
         prep1[[fname]]$rarity <- rr$r1
         prep2[[fname]]$rarity <- rr$r2
+        prep1[[fname]]$u_freq <- rr$u1
+        prep2[[fname]]$u_freq <- rr$u2
+        if (f$type == "person_full_name") {
+          rr_l <- compute_pooled_token_rarity(
+            prep1[[fname]]$tok_last, prep2[[fname]]$tok_last,
+            prep1[[fname]]$sx_last, prep2[[fname]]$sx_last,
+            min_rows = min_rows
+          )
+          prep1[[fname]]$u_last <- rr_l$u1
+          prep2[[fname]]$u_last <- rr_l$u2
+        }
+      }
+    } else if (f$type == "ssn") {
+      if (mode == "self_dedup") {
+        uu <- compute_pooled_id_freq(prep1[[fname]]$clean, NULL, min_rows = min_rows, min_u = 1e-7)
+        prep1[[fname]]$u_freq <- uu$u1
+        prep2[[fname]]$u_freq <- uu$u1
+      } else {
+        uu <- compute_pooled_id_freq(prep1[[fname]]$clean, prep2[[fname]]$clean, min_rows = min_rows, min_u = 1e-7)
+        prep1[[fname]]$u_freq <- uu$u1
+        prep2[[fname]]$u_freq <- uu$u2
       }
     }
   }
@@ -427,13 +541,22 @@ score_person_first_name_vec <- function(p1, p2, idx1, idx2, nick_map, nthread = 
       (nchar(s1[rem]) == 1L & substr(t1_2, 1L, 1L) == s1[rem]) |
         (nchar(s2[rem]) == 1L & substr(t1_1, 1L, 1L) == s2[rem])
     )
+    init_tok1 <- (
+      !init_direct &
+        ((nchar(t1_1) == 1L & substr(t1_2, 1L, 1L) == t1_1) |
+           (nchar(t1_2) == 1L & substr(t1_1, 1L, 1L) == t1_2))
+    )
     init_mid <- (
       (nchar(t2_1) == 1L & substr(t1_2, 1L, 1L) == t2_1) |
-        (nchar(t2_2) == 1L & substr(t1_1, 1L, 1L) == t2_2)
+        (nchar(t2_2) == 1L & substr(t1_1, 1L, 1L) == t2_2) |
+        (nchar(t2_1) == 1L & nzchar(t2_2) & substr(t2_2, 1L, 1L) == t2_1) |
+        (nchar(t2_2) == 1L & nzchar(t2_1) & substr(t2_1, 1L, 1L) == t2_2)
     )
     init_score <- fcase(
-      init_direct, 0.62,
-      init_mid,    0.55,
+      init_direct,            0.62,
+      init_tok1 & init_mid,   0.65,
+      init_tok1,              0.58,
+      init_mid,               0.55,
       default = 0.0
     )
 
@@ -759,4 +882,158 @@ compute_non_name_corroboration <- function(fields_cfg, field_scores, field_eff, 
 
   if (!has_non_name_field) return(rep(1.0, n_pairs))
   pmin(1.0, pmax(0.0, 1.0 - not_matched_prob))
+}
+
+# ---------------------------------------------------------------------------
+# Empirical Bayesian (Fellegi-Sunter) Log-Likelihood Ratio Scoring
+# ---------------------------------------------------------------------------
+
+compute_bayesian_weighted_scores <- function(
+  fields_cfg,
+  field_scores,
+  field_eff,
+  prep1,
+  prep2,
+  idx1,
+  idx2,
+  dob_detail,
+  suffix_conflict,
+  n1_total,
+  scoring_cfg
+) {
+  n <- length(idx1)
+  n1_eff <- max(as.numeric(n1_total), 10000.0)
+  expected_hits <- if (!is.null(scoring_cfg$expected_match_count)) {
+    as.numeric(scoring_cfg$expected_match_count)
+  } else {
+    0.5
+  }
+  prior_p <- min(0.05, max(1e-8, expected_hits / n1_eff))
+  log_odds <- rep(log(prior_p / (1.0 - prior_p)), n)
+
+  for (f in fields_cfg) {
+    fname <- f$name
+    ftype <- f$type
+    sc <- field_scores[[fname]]
+    eff <- field_eff[[fname]]
+    if (is.null(sc) || is.null(eff)) next
+
+    comp <- !is.na(sc) & eff > 0.0
+    if (!any(comp)) next
+    ci <- which(comp)
+    sci <- sc[ci]
+    effi <- eff[ci]
+    llr <- rep(0.0, length(ci))
+
+    if (ftype %chin% c("person_first_name", "person_last_name", "person_full_name")) {
+      p1 <- prep1[[fname]]
+      p2 <- prep2[[fname]]
+      default_u <- if (ftype == "person_full_name") 0.002 else 0.01
+      u1 <- if (!is.null(p1$u_freq)) p1$u_freq[idx1[ci]] else rep(NA_real_, length(ci))
+      u2 <- if (!is.null(p2$u_freq)) p2$u_freq[idx2[ci]] else rep(NA_real_, length(ci))
+      u_base <- ifelse(is.na(u1) | is.na(u2), default_u, pmax(u1, u2))
+
+      if (ftype == "person_full_name" && !is.null(p1$u_last) && !is.null(p2$u_last)) {
+        ul1 <- p1$u_last[idx1[ci]]
+        ul2 <- p2$u_last[idx2[ci]]
+        both_multi <- p1$n_tok[idx1[ci]] >= 2L & p2$n_tok[idx2[ci]] >= 2L & !is.na(ul1) & !is.na(ul2)
+        if (any(both_multi)) {
+          u_last <- pmax(ul1[both_multi], ul2[both_multi])
+          u_base[both_multi] <- pmin(0.40, pmax(1e-5, u_base[both_multi] * u_last))
+        }
+      }
+      u_base <- pmin(0.15, pmax(1e-5, u_base))
+
+      m_prob <- if (ftype == "person_first_name") 0.88 else 0.90
+      llr_agree <- log(m_prob / u_base)
+      llr_disagree <- log((1.0 - m_prob) / (1.0 - u_base))
+
+      # Initial matches (single-char first/middle initial) vs true mismatches
+      has_init <- (
+        nchar(p1$tok1[idx1[ci]]) == 1L | nchar(p2$tok1[idx2[ci]]) == 1L |
+          nchar(p1$tok2[idx1[ci]]) == 1L | nchar(p2$tok2[idx2[ci]]) == 1L
+      )
+
+      hi_exact <- sci >= 0.97
+      hi_part  <- !hi_exact & sci >= 0.85
+      mid_fuzz <- !hi_exact & !hi_part & sci >= 0.70
+      init_hit <- !hi_exact & !hi_part & !mid_fuzz & sci >= 0.54 & has_init
+      low_mis  <- !hi_exact & !hi_part & !mid_fuzz & !init_hit
+
+      if (any(hi_exact)) {
+        llr[hi_exact] <- llr_agree[hi_exact] + (sci[hi_exact] - 1.0) * 2.0
+      }
+      if (any(hi_part)) {
+        w_adj <- (sci[hi_part] - 0.85) / 0.12
+        llr[hi_part] <- (0.55 + 0.45 * w_adj) * llr_agree[hi_part]
+      }
+      if (any(mid_fuzz)) {
+        w_adj <- (sci[mid_fuzz] - 0.70) / 0.15
+        llr[mid_fuzz] <- w_adj * (0.55 * llr_agree[mid_fuzz]) + (1.0 - w_adj) * llr_disagree[mid_fuzz]
+      }
+      if (any(init_hit)) {
+        llr[init_hit] <- ifelse(sci[init_hit] >= 0.60, 1.8, 1.0)
+      }
+      if (any(low_mis)) {
+        llr[low_mis] <- llr_disagree[low_mis] + sci[low_mis] * 0.5
+      }
+    } else if (ftype == "ssn") {
+      p1 <- prep1[[fname]]
+      p2 <- prep2[[fname]]
+      u1 <- if (!is.null(p1$u_freq)) p1$u_freq[idx1[ci]] else rep(1e-7, length(ci))
+      u2 <- if (!is.null(p2$u_freq)) p2$u_freq[idx2[ci]] else rep(1e-7, length(ci))
+      u_ssn <- pmin(0.10, pmax(1e-7, pmax(u1, u2)))
+
+      llr <- fcase(
+        sci >= 0.999, log(0.94 / u_ssn),
+        sci >= 0.84,  log(0.05 / pmin(0.01, u_ssn * 50.0)),
+        sci >= 0.60,  log(0.008 / pmin(0.05, u_ssn * 500.0)),
+        rep(TRUE, length(sci)), log(0.015 / 0.999) + sci * 0.5
+      )
+    } else if (ftype == "dob_composite") {
+      det <- if (!is.null(dob_detail)) dob_detail[ci] else rep("not_comparable", length(ci))
+      llr <- fcase(
+        det == "full_exact",                           10.0,
+        det == "month_day_swapped",                     6.2,
+        det == "year_month_exact" & sci >= 0.95,        6.75,
+        det == "year_month_exact" & sci < 0.95,         4.5,
+        det == "year_exact",                            4.25,
+        det == "month_exact",                           2.35,
+        det == "year_off_1_2" & effi >= 0.85,           5.2,
+        det == "year_off_1_2",                          0.4,
+        det == "ym_month_off_1",                        2.7,
+        det == "ym_year_off_1_2",                       2.0,
+        det == "mismatch",                             -3.8 * effi,
+        default = 0.0
+      )
+    } else if (ftype == "phone") {
+      llr <- fcase(
+        sci >= 0.99, 11.0,
+        sci >= 0.70,  6.0,
+        rep(TRUE, length(sci)), -3.0 + sci * 0.5
+      )
+    } else if (ftype == "zip") {
+      llr <- fcase(
+        sci >= 0.99, 4.5,
+        sci >= 0.65, 2.0,
+        rep(TRUE, length(sci)), -2.5 + sci * 0.5
+      )
+    } else if (ftype == "fuzzy_string") {
+      llr <- fcase(
+        sci >= 0.95, 5.5,
+        sci >= 0.75, ((sci - 0.75) / 0.20) * 5.5,
+        rep(TRUE, length(sci)), -2.5 + sci * 0.5
+      )
+    } else if (ftype == "exact") {
+      llr <- ifelse(sci >= 0.99, 8.0, -3.5)
+    }
+
+    log_odds[ci] <- log_odds[ci] + llr
+  }
+
+  suf_pen_llr <- if (!is.null(scoring_cfg$suffix_conflict_llr)) as.numeric(scoring_cfg$suffix_conflict_llr) else 2.0
+  log_odds <- log_odds - ifelse(suffix_conflict, suf_pen_llr, 0.0)
+
+  temp <- if (!is.null(scoring_cfg$bayesian_temperature)) max(0.05, as.numeric(scoring_cfg$bayesian_temperature)) else 3.0
+  plogis(log_odds / temp)
 }

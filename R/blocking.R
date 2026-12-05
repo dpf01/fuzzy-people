@@ -202,6 +202,7 @@ build_d1_block_index <- function(prep1, blocking_cfg, nick_map = NULL, verbose =
       cat(sprintf("  [index] %-32s: %s keys\n", pname, format(nrow(b1), big.mark = ",")))
     }
   }
+  gc(FALSE)
   idx_list
 }
 
@@ -246,6 +247,7 @@ generate_candidates_for_batch <- function(
     }
 
     pairs <- joined[, .(d2_idx = i.row_idx, d1_idx = row_idx)]
+    rm(joined, b2)
     if (mode == "self_dedup") {
       pairs <- pairs[d2_idx < d1_idx]
     }
@@ -258,10 +260,13 @@ generate_candidates_for_batch <- function(
   }
 
   non_empty <- Filter(Negate(is.null), pair_list)
+  rm(pair_list)
   if (length(non_empty) == 0L) {
     return(data.table(d2_idx = integer(0), d1_idx = integer(0)))
   }
-  all_pairs <- unique(rbindlist(non_empty))
+  all_pairs <- rbindlist(non_empty)
+  rm(non_empty)
+  all_pairs <- unique(all_pairs)
   if (verbose) {
     cat(sprintf("  [block] TOTAL unique candidate pairs : %s\n", format(nrow(all_pairs), big.mark = ",")))
   }
